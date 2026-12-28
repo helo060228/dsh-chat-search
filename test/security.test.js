@@ -243,3 +243,76 @@ test('search exceptions return a generic non-cacheable response', async () => {
     } finally { fs.existsSync = original; }
   });
 });
+
+test('user messages inherit turn from turn/start, use ev.time, and skip hidden context injections', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-chat-search-v4-'));
+  const previous = { DSH_HOME: process.env.DSH_HOME, APPDATA: process.env.APPDATA };
+  const cwd = process.cwd();
+  process.env.DSH_HOME = root;
+  process.env.APPDATA = path.join(root, 'appdata');
+  process.chdir(root);
+  const ws = path.join(root, 'sessions', '--v4~0020workspace--');
+  fs.mkdirSync(path.join(ws, 'session-v4'), { recursive: true });
+  const events = [
+    { type: 'session/title', data: { title: 'V4 Session' } },
+    { type: 'turn/start', seq: 1, time: 1000, data: { turn: 4 } },
+    { type: 'user/message', seq: 2, time: 1001, surfaceOp: 'append', data: {
+      id: 'u-real', source: { kind: 'user' }, content: [{ type: 'text', text: 'Real human pr message' }]
+    } },
+    { type: 'user/message', seq: 3, time: 1002, surfaceOp: 'append', data: {
+      id: 'u-hidden-skill', source: { kind: 'skill-catalog' }, content: [{ type: 'text', text: 'Hidden skill pr catalog' }]
+    } },
+    { type: 'user/message', seq: 4, time: 1003, surfaceOp: 'append', data: {
+      id: 'u-hidden-ctx', source: { kind: 'runtime-context' }, content: [{ type: 'text', text: 'Hidden runtime pr context' }]
+    } },
+    { type: 'user/message', seq: 5, time: 1004, surfaceOp: { kind: 'replace' }, data: {
+      id: 'u-compact', source: { kind: 'compact-checkpoint' }, content: [{ type: 'text', text: 'Compact pr summary' }]
+    } },
+    { type: 'assistant/message', seq: 6, time: 1005, surfaceOp: 'append', data: {
+      turn: 4, message: { id: 'a-real', content: [{ type: 'text', text: 'Assistant pr reply' }] }
+    } }
+  ];
+  fs.writeFileSync(
+    path.join(ws, 'session-v4', 'session.v4.jsonl.zstd'),
+    zlib.zstdCompressSync(Buffer.from(events.map(JSON.stringify).join('\n')))
+  );
+  try {
+    const response = await createPlugin().route.fetch(request('  pr  '));
+    assert.equal(response.status, 200);
+    const data = await response.json();
+    assert.equal(data.totalMatches, 2);
+    assert.equal(data.sessions.length, 1);
+    const matches = data.sessions[0].matches;
+    assert.deepEqual(matches.map((m) => [m.role, m.nodeKey, m.turn, m.timestamp]), [
+      ['user', 'u-real', 4, 1001],
+      ['assistant', 'a-real', 4, 1005]
+    ]);
+  } finally {
+    process.chdir(cwd);
+    for (const [name, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[name]; else process.env[name] = value;
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('sessionId scopes search to a single session and rejects traversal values cleanly', async () => {
+  await withSessions(async () => {
+    const scoped = await createPlugin().route.fetch(new Request(
+      'http://dsh.internal/api/chat-search?q=fictional&sessionId=session-fictional-b',
+      { headers: { host: '127.0.0.1:32123' } }
+    ));
+    assert.equal(scoped.status, 200);
+    const scopedData = await scoped.json();
+    assert.equal(scopedData.sessions.length, 1);
+    assert.equal(scopedData.sessions[0].sessionId, 'session-fictional-b');
+    assert.equal(scopedData.totalMatches, 1);
+
+    const traversal = await createPlugin().route.fetch(new Request(
+      'http://dsh.internal/api/chat-search?q=fictional&sessionId=../session-fictional-a',
+      { headers: { host: '127.0.0.1:32123' } }
+    ));
+    assert.equal(traversal.status, 200);
+    assert.deepEqual(await traversal.json(), { ok: true, totalMatches: 0, sessions: [] });
+  });
+});

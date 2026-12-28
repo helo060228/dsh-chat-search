@@ -27,15 +27,15 @@ login. After updating, reload the host and browser to load the new code. Run
   - New clicks, leaving the destination, or unloading the plugin cancel stale jumps; an unfinished jump displays a status message.
 
 - 💬 **In-Chat Search**:
-  - Search within the current active session in real-time;
-  - Navigate previous/next matches with keyboard shortcuts.
+  - Search within the current active session in real-time, combining live in-memory chat nodes, scoped full-history lookup (`sessionId`), and visible DOM fallback so even unloaded earlier turns are searchable;
+  - Navigate previous/next matches with keyboard shortcuts and jump directly to matching turns.
 
 - 🎯 **Context Highlighting & Instant Navigation**:
   - Multi-tier DOM anchor resolution (`data-chat-anchor-key` / `data-chat-node-key` / `data-chat-turn`);
   - Smooth viewport scrolling + 2.5s pulsing outline glow (`dsh_cs_flash`) to pinpoint target messages immediately.
 
 - ⌨️ **Keyboard Shortcuts**:
-  - `Ctrl + Shift + F` / `Alt + F`: Open global search panel;
+  - `Ctrl + Shift + F`: Open global search panel;
   - `Ctrl + F`: Open in-chat search;
   - `Enter` / `Shift + Enter`: Next / previous match in current chat;
   - `Esc`: Close search panel.

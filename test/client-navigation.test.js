@@ -55,7 +55,8 @@ function createRow(key, turn, text, role = 'user') {
 }
 
 function createClient({ results, initialSession = 'source', rows = [], openSession, loadThrough,
-  sessionSnapshot, chatSnapshot, referenceReady, sessionOpen, legacy = false, onRelease } = {}) {
+  sessionSnapshot, chatSnapshot, referenceReady, sessionOpen, legacy = false, onRelease,
+  passUseSessions = true, fetchImpl } = {}) {
   const clock = createClock();
   const hooks = [];
   const effects = [];
@@ -70,6 +71,7 @@ function createClient({ results, initialSession = 'source', rows = [], openSessi
   let current = initialSession;
   let renderedRows = rows;
   let renderedSession = initialSession;
+  let injectedStyle = null;
   const bindings = new Map();
   const root = {
     isConnected: true,
@@ -81,6 +83,7 @@ function createClient({ results, initialSession = 'source', rows = [], openSessi
   };
   const environment = {
     clock, scrolls,
+    get injectedCss() { return injectedStyle ? injectedStyle.textContent : ''; },
     setRows(value, sessionId = current) { renderedRows = value; renderedSession = sessionId; attachRows(); },
     setCurrent(value) {
       current = value;
@@ -97,11 +100,17 @@ function createClient({ results, initialSession = 'source', rows = [], openSessi
       clock.clearTimeout(renderTimer);
       for (const hook of hooks) hook?.cleanup?.();
     },
-    async search() {
+    async search(queryText = 'needle') {
       find(tree, (node) => node.props?.className === 'dsh_cs_launcher').props.onClick();
       await clock.advance(0);
-      find(tree, (node) => node.props?.className === 'dsh_cs_input').props.onChange({ target: { value: 'needle' } });
+      find(tree, (node) => node.props?.className === 'dsh_cs_input').props.onChange({ target: { value: queryText } });
       await clock.advance(300);
+    },
+    async switchToCurrentMode() {
+      const tabs = findAll(tree, (node) => node.props?.className === 'dsh_cs_tab');
+      assert.ok(tabs[1], 'Current-chat search tab is rendered');
+      tabs[1].props.onClick();
+      await clock.advance(0);
     },
     clickResult(index = 0) {
       const matches = findAll(tree, (node) => node.props?.className === 'dsh_cs_match_item');
@@ -124,7 +133,13 @@ function createClient({ results, initialSession = 'source', rows = [], openSessi
   attachRows();
   const document = {
     activeElement: null,
-    querySelector: () => ({}), // Style is already installed by the host.
+    head: {
+      appendChild(node) { injectedStyle = node; return node; }
+    },
+    createElement(tag) {
+      return { tagName: String(tag).toUpperCase(), attrs: new Map(), textContent: '', setAttribute(k, v) { this.attrs.set(k, v); } };
+    },
+    querySelector: (selector) => selector.includes('data-plugin-css') ? injectedStyle : null,
     querySelectorAll(selector) {
       if (selector.includes('data-conversation-content')) return [root];
       if (selector.includes('data-chat-')) return renderedRows;
@@ -219,9 +234,17 @@ function createClient({ results, initialSession = 'source', rows = [], openSessi
     requestAnimationFrame: (callback) => clock.setTimeout(callback, 16),
     cancelAnimationFrame: clock.clearTimeout,
     Date: class extends Date { static now() { return clock.now(); } },
-    fetch: async () => ({ ok: true, json: async () => ({
-      ok: true, totalMatches: results.reduce((sum, result) => sum + result.matches.length, 0), sessions: results
-    }) }),
+    fetch: fetchImpl || (async (url) => {
+      const list = results || [];
+      const parsed = new URL(String(url), 'http://dsh.internal');
+      const scopedId = parsed.searchParams.get('sessionId');
+      const filtered = scopedId ? list.filter((item) => item.sessionId === scopedId) : list;
+      return { ok: true, json: async () => ({
+        ok: true,
+        totalMatches: filtered.reduce((sum, item) => sum + item.matches.length, 0),
+        sessions: filtered
+      }) };
+    }),
     console
   }, { filename: 'lib/client.js' });
   exported.apply({ sessions, uiWorkspace, uiConversation, slots: {
@@ -230,7 +253,10 @@ function createClient({ results, initialSession = 'source', rows = [], openSessi
   } });
   function render() {
     hookIndex = 0;
-    tree = component({ ...injected, useSessions: (selector) => selector(sessions.list?.getSnapshot() || sessions.getSnapshot()) });
+    const renderProps = passUseSessions
+      ? { ...injected, useSessions: (selector) => selector(sessions.list?.getSnapshot() || sessions.getSnapshot()) }
+      : { ...injected };
+    tree = component(renderProps);
     while (effects.length) effects.shift()();
   }
   render();
@@ -565,5 +591,171 @@ test('already-open and legacy sessions also use the cancellable single-click pat
   await client.clock.advance(1800);
   assert.equal(opened, 0);
   assert.equal(row.getAttribute('data-chat-search-target'), 'true');
+  client.unmount();
+});
+
+test('injected CSS prevents flex-shrink collapse on scroll body, cards, and match items', () => {
+  const client = createClient({ results: [] });
+  const css = client.injectedCss;
+  const ruleFor = (selector) => {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const match = css.match(new RegExp(escaped + '\\s*\\{([^}]*)\\}'));
+    assert.ok(match, `Rule ${selector} must exist in injected CSS`);
+    return match[1];
+  };
+  const bodyRule = ruleFor('.dsh_cs_body');
+  assert.match(bodyRule, /min-height:\s*0/);
+  assert.match(bodyRule, /overflow-y:\s*auto/);
+  for (const selector of ['.dsh_cs_header', '.dsh_cs_subbar', '.dsh_cs_footer', '.dsh_cs_session_card', '.dsh_cs_match_item']) {
+    assert.match(ruleFor(selector), /flex-shrink:\s*0/, `${selector} must set flex-shrink: 0`);
+  }
+  assert.match(ruleFor('.dsh_cs_modal'), /--dsw-alias-bg-layer-2/);
+  client.unmount();
+});
+
+test('in-chat search tracks session selection reactively without host useSessions prop', async () => {
+  const snapshots = {
+    'session-a': {
+      order: ['u1', 'ctx1', 'a1'],
+      nodes: new Map([
+        ['u1', { key: 'u1', kind: 'user', location: { turn: { turn: 2 } }, data: { seq: 10, content: [{ type: 'text', text: 'first session text' }] } }],
+        ['ctx1', { key: 'ctx1', kind: 'context', data: { seq: 11, content: [{ type: 'text', text: 'hidden needle in context' }] } }],
+        ['a1', { key: 'a1', kind: 'assistant-step', data: { turn: 2, finalNode: { seq: 12, blocks: [{ kind: 'text', text: 'assistant reply in a' }] } } }]
+      ])
+    },
+    'session-b': {
+      order: ['s1', 'hidden1', 'a2'],
+      nodes: new Map([
+        ['s1', { key: 's1', kind: 'steering', location: { turn: { turn: 5 } }, data: { seq: 41, content: [{ type: 'text', text: 'steering needle input' }] } }],
+        ['hidden1', { key: 'hidden1', kind: 'assistant-step', visibility: 'hidden', data: { turn: 5, blocks: [{ kind: 'text', text: 'invisible needle' }] } }],
+        ['a2', { key: 'a2', kind: 'assistant-step', data: { turn: 5, finalNode: { seq: 42, blocks: [{ kind: 'text', text: 'settled needle answer' }] } } }]
+      ])
+    }
+  };
+  const client = createClient({
+    passUseSessions: false,
+    initialSession: 'session-a',
+    results: [],
+    chatSnapshot: (_env, id) => snapshots[id] || { order: [], nodes: new Map() }
+  });
+  await client.search('needle');
+  await client.switchToCurrentMode();
+  await client.clock.advance(250);
+  // Session A only has a hidden context node containing "needle", which must be excluded.
+  assert.equal(findAll(client.tree, (node) => node.props?.className === 'dsh_cs_match_item').length, 0);
+
+  // Switch active session via uiWorkspace.selection without passing useSessions.
+  client.setCurrent('session-b');
+  await client.clock.advance(250);
+  const items = findAll(client.tree, (node) => node.props?.className === 'dsh_cs_match_item');
+  assert.equal(items.length, 2);
+  const renderedText = JSON.stringify(items);
+  assert.ok(renderedText.includes('第 5 轮'));
+  assert.ok(renderedText.includes('用户'));
+  assert.ok(renderedText.includes('助手'));
+  assert.ok(!renderedText.includes('invisible needle'));
+  client.unmount();
+});
+
+test('in-chat search merges older disk history via scoped API and passes eventSeq to loadThrough', async () => {
+  const loadedSeqs = [];
+  const oldRow = createRow('old-key', 1, 'older needle from turn one');
+  const client = createClient({
+    passUseSessions: false,
+    initialSession: 'long-session',
+    results: [{
+      sessionId: 'long-session',
+      title: 'Long Session',
+      matchCount: 1,
+      matches: [{ nodeKey: 'old-key', turn: 1, eventSeq: 5, role: 'user', snippet: 'older needle from turn one' }]
+    }],
+    chatSnapshot: () => ({ order: ['recent'], nodes: new Map([
+      ['recent', { key: 'recent', kind: 'user', location: { turn: { turn: 9 } }, data: { seq: 90, content: [{ type: 'text', text: 'recent needle in memory' }] } }]
+    ]) }),
+    loadThrough(seq, env) {
+      loadedSeqs.push(seq);
+      env.setRows([oldRow], 'long-session');
+    }
+  });
+  await client.search('needle');
+  await client.switchToCurrentMode();
+  await client.clock.advance(250);
+  const items = findAll(client.tree, (node) => node.props?.className === 'dsh_cs_match_item');
+  assert.equal(items.length, 2, 'Should merge unloaded backend history with in-memory hit');
+  client.clickResult(0);
+  await client.clock.advance(2200);
+  assert.deepEqual(loadedSeqs, [5]);
+  assert.equal(oldRow.getAttribute('data-chat-search-target'), 'true');
+  client.unmount();
+});
+
+test('in-chat search falls back to rendered DOM rows when snapshot has no nodes', async () => {
+  const domRow = createRow('dom-row-1', 3, 'visible dom needle message', 'user');
+  const client = createClient({
+    passUseSessions: false,
+    initialSession: 'dom-session',
+    rows: [domRow],
+    results: [],
+    chatSnapshot: () => ({ order: [], nodes: new Map() })
+  });
+  await client.search('needle');
+  await client.switchToCurrentMode();
+  await client.clock.advance(250);
+  const items = findAll(client.tree, (node) => node.props?.className === 'dsh_cs_match_item');
+  assert.equal(items.length, 1);
+  client.clickResult(0);
+  await client.clock.advance(2200);
+  assert.equal(domRow.getAttribute('data-chat-search-target'), 'true');
+  client.unmount();
+});
+
+test('stale global search response does not overwrite newer query results', async () => {
+  const resolvers = new Map();
+  const client = createClient({
+    results: [],
+    fetchImpl: (url) => new Promise((resolve) => {
+      const q = new URL(String(url), 'http://dsh.internal').searchParams.get('q');
+      resolvers.set(q, () => resolve({
+        ok: true,
+        json: async () => ({
+          ok: true,
+          totalMatches: 1,
+          sessions: [result('session-' + q, 'k-' + q)]
+        })
+      }));
+    })
+  });
+  find(client.tree, (node) => node.props?.className === 'dsh_cs_launcher').props.onClick();
+  await client.clock.advance(0);
+  find(client.tree, (node) => node.props?.className === 'dsh_cs_input').props.onChange({ target: { value: 'old' } });
+  await client.clock.advance(300);
+  find(client.tree, (node) => node.props?.className === 'dsh_cs_input').props.onChange({ target: { value: 'fresh' } });
+  await client.clock.advance(300);
+
+  // Resolve newer request first, then stale older request.
+  resolvers.get('fresh')();
+  await client.clock.advance(10);
+  resolvers.get('old')();
+  await client.clock.advance(10);
+
+  const cards = findAll(client.tree, (node) => node.props?.className === 'dsh_cs_card_title');
+  assert.deepEqual(cards.map((node) => node.children.join('')), ['session-fresh']);
+  client.unmount();
+});
+
+test('expanded global session card paginates more than 20 matches with a show-more button', async () => {
+  const manyMatches = Array.from({ length: 25 }, (_, i) => ({
+    nodeKey: 'k-' + i, turn: i + 1, eventSeq: i + 1, role: 'user', snippet: 'needle item ' + i
+  }));
+  const client = createClient({
+    results: [{ sessionId: 'busy', title: 'Busy Session', matchCount: 25, matches: manyMatches }]
+  });
+  await client.search('needle');
+  assert.equal(findAll(client.tree, (node) => node.props?.className === 'dsh_cs_match_item').length, 20);
+  const moreBtn = find(client.tree, (node) => node.props?.className === 'dsh_cs_more_btn');
+  assert.ok(moreBtn, 'Show-more button should be rendered for >20 matches');
+  moreBtn.props.onClick();
+  await client.clock.advance(0);
+  assert.equal(findAll(client.tree, (node) => node.props?.className === 'dsh_cs_match_item').length, 25);
   client.unmount();
 });
